@@ -50,7 +50,7 @@ internal sealed class ExcelImportForm : Form
         BackColor = Color.FromArgb(246, 248, 251);
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 8, Padding = new Padding(16) };
-        foreach (int height in new[] { 48, 31, 42, 42, 42, 46 }) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        foreach (int height in new[] { 48, 31, 42, 42, 42, 72 }) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
         Controls.Add(layout);
@@ -117,8 +117,8 @@ internal sealed class ExcelImportForm : Form
     private void RefreshActions()
     {
         bool idle = running == null;
-        reload.Enabled = tables.Enabled = idle;
-        browse.Enabled = template.Enabled = idle && Target != null;
+        reload.Enabled = tables.Enabled = template.Enabled = idle;
+        browse.Enabled = idle && Target != null;
         validate.Enabled = idle && Target != null && file.Text.Length > 0;
         report.Enabled = idle && plan?.Issues.Count > 0;
         commit.Enabled = idle && plan?.Valid == true && checkedSchema != null && checkedSchema.WriteBlock == null;
@@ -131,6 +131,7 @@ internal sealed class ExcelImportForm : Form
         checkedSchema = null;
         grid.Rows.Clear();
         grid.Columns.Clear();
+        grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
         RefreshActions();
     }
 
@@ -145,7 +146,9 @@ internal sealed class ExcelImportForm : Form
         catch (OperationCanceledException) { result.Text = "操作已取消。"; }
         catch (SqlException ex)
         {
-            result.Text = $"SQL Server 错误 {ex.Number}。请核对连接、目标表权限和数据库版本。";
+            ResetPreview();
+            AddDatabaseError(importer.DescribeSqlError(ex));
+            ShowPreview();
             log($"Excel 导入操作遇到 SQL Server 错误 {ex.Number}。");
         }
         catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ImportWriteException)
@@ -189,13 +192,23 @@ internal sealed class ExcelImportForm : Form
     private async Task Download()
     {
         ImportTable table = Target;
-        if (table == null) return;
+        if (running != null) return;
+        if (table == null)
+        {
+            result.Text = "请先选择目标表，再下载 Excel 模板；已选导入文件无需清除。";
+            return;
+        }
         using var dialog = new SaveFileDialog
         {
             Filter = "Excel 工作簿 (*.xlsx)|*.xlsx", DefaultExt = "xlsx", AddExtension = true,
-            FileName = Util.Safe(table.Schema + "_" + table.Name) + "_导入模板.xlsx"
+            FileName = TemplateFileName(table, file.Text)
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        if (TemplateIsImportFile(dialog.FileName, file.Text))
+        {
+            result.Text = "该路径是当前选中的导入文件。请再次下载并另存空白模板，避免覆盖已填写数据。";
+            return;
+        }
         await Operate("正在读取列结构并生成模板…", async token =>
         {
             var schema = await importer.Schema(table, token);
@@ -204,6 +217,14 @@ internal sealed class ExcelImportForm : Form
             log("已生成 SQL Server Excel 导入模板。");
         });
     }
+
+    internal static string TemplateFileName(ImportTable table, string importFile)
+        => Util.Safe(table.Schema + "_" + table.Name) + (string.IsNullOrEmpty(importFile)
+            ? "_导入模板.xlsx" : "_空白模板_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".xlsx");
+
+    internal static bool TemplateIsImportFile(string targetPath, string importFile)
+        => !string.IsNullOrEmpty(importFile) && string.Equals(Path.GetFullPath(targetPath),
+            Path.GetFullPath(importFile), StringComparison.OrdinalIgnoreCase);
 
     private void Browse()
     {
@@ -221,13 +242,39 @@ internal sealed class ExcelImportForm : Form
         ResetPreview();
         await Operate("正在校验工作簿、字段和可检查的唯一键…", async token =>
         {
-            var schema = await importer.Schema(table, token);
-            var checkedPlan = await Task.Run(() => ExcelImportWorkbook.Read(path, schema, token), token);
-            await importer.CheckExisting(schema, checkedPlan, token);
-            checkedSchema = schema;
-            plan = checkedPlan;
+            ImportPlan checkedPlan = null;
+            try
+            {
+                var schema = await importer.Schema(table, token);
+                checkedPlan = await Task.Run(() => ExcelImportWorkbook.Read(path, schema, token), token);
+                await importer.CheckExisting(schema, checkedPlan, token);
+                checkedSchema = schema;
+                plan = checkedPlan;
+            }
+            catch (InvalidDataException ex)
+            {
+                plan = checkedPlan ?? new ImportPlan();
+                plan.AddIssue(new ImportIssue(0, "工作簿", ex.Message));
+            }
+            catch (InvalidOperationException ex) when (!token.IsCancellationRequested)
+            {
+                plan = checkedPlan ?? new ImportPlan();
+                plan.AddIssue(new ImportIssue(0, "表结构 / 权限", ex.Message));
+            }
+            catch (SqlException ex) when (!token.IsCancellationRequested)
+            {
+                plan = checkedPlan ?? new ImportPlan();
+                AddDatabaseError(importer.DescribeSqlError(ex));
+            }
             ShowPreview();
         });
+    }
+
+    private void AddDatabaseError(string detail)
+    {
+        checkedSchema = null;
+        plan ??= new ImportPlan();
+        plan.AddIssue(new ImportIssue(0, "数据库检查", detail));
     }
 
     private void ShowPreview()
@@ -236,13 +283,27 @@ internal sealed class ExcelImportForm : Form
         {
             grid.Columns.Add("row", "Excel 行");
             grid.Columns.Add("field", "字段 / 索引");
+            grid.Columns.Add("expected", "目标类型");
+            grid.Columns.Add("actual", "原值摘要");
             grid.Columns.Add("reason", "原因");
-            grid.Columns[1].Width = 200;
-            grid.Columns[2].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+            grid.Columns[0].Width = 72;
+            grid.Columns[1].Width = 150;
+            grid.Columns[2].Width = 130;
+            grid.Columns[3].Width = 180;
+            grid.Columns[4].Width = 460;
             foreach (var issue in plan.Issues.Take(2000))
-                grid.Rows.Add(issue.Row == 0 ? "" : issue.Row.ToString(), issue.Column, issue.Reason);
-            result.Text = plan.Issues.Count >= 2000 ? "已列出前 2000 项错误。请修正后重新校验。"
-                : $"发现 {plan.Issues.Count} 项错误。请修正后重新校验。";
+                grid.Rows.Add(issue.Row == 0 ? "" : issue.Row.ToString(), issue.Column,
+                    issue.Expected, issue.Actual, issue.Reason);
+            if (plan.Issues.All(issue => issue.Row == 0 && issue.Column == "数据库检查"))
+            {
+                foreach (int index in new[] { 0, 2, 3 }) grid.Columns[index].Visible = false;
+                grid.Columns[4].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+                grid.Columns[4].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+                grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.DisplayedCells;
+            }
+            result.Text = plan.DataRows == 0 && plan.Issues.Any(issue => issue.Column == "数据库检查")
+                ? "数据库检查未完成。请查看下方具体错误，或点击“保存错误报告”。"
+                : plan.IssueSummary;
             return;
         }
         var columns = checkedSchema.Writable.Take(20).ToArray();
@@ -311,11 +372,8 @@ internal sealed class ExcelImportForm : Form
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         try
         {
-            using var writer = new StreamWriter(dialog.FileName, false, new System.Text.UTF8Encoding(true));
-            writer.WriteLine("Excel行,字段或索引,原因");
-            foreach (var issue in plan.Issues)
-                writer.WriteLine($"{issue.Row},{Util.Csv(issue.Column, issue.Column)},{Util.Csv(issue.Reason, issue.Reason)}");
-            result.Text = "错误报告已保存。";
+            plan.WriteReport(dialog.FileName);
+            result.Text = $"错误报告已保存，共 {plan.Issues.Count} 项明细。" + Environment.NewLine + plan.IssueSummary;
         }
         catch (Exception) { result.Text = "无法保存错误报告，请检查目录权限。"; }
     }

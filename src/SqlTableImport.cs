@@ -7,6 +7,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.SqlClient;
@@ -51,15 +52,53 @@ internal sealed record ImportSchema(ImportTable Table, string Server, string Dat
         : null;
 }
 
-internal sealed record ImportIssue(int Row, string Column, string Reason);
+internal sealed record ImportIssue(int Row, string Column, string Reason, string Expected = "", string Actual = "");
 internal sealed record ImportRow(int Number, Dictionary<int, object> Values);
 internal sealed class ImportPlan
 {
+    internal const int MaxRetainedIssues = 50000;
     internal readonly List<ImportRow> Rows = new();
     internal readonly List<ImportIssue> Issues = new();
     internal int DataRows;
     internal string SourceHash;
-    internal bool Valid => DataRows > 0 && Rows.Count == DataRows && Issues.Count == 0;
+    private int omittedIssues;
+    internal int IssueCount => Issues.Count + omittedIssues;
+    internal bool Valid => DataRows > 0 && Rows.Count == DataRows && IssueCount == 0;
+
+    internal void AddIssue(ImportIssue issue)
+    {
+        if (Issues.Count < MaxRetainedIssues || issue.Row == 0) Issues.Add(issue);
+        else omittedIssues++;
+    }
+
+    internal string IssueSummary
+    {
+        get
+        {
+            string counts = $"已检查 {DataRows} 行，发现 {IssueCount} 项问题。";
+            string limit = DataRows > ExcelImportWorkbook.MaxRows
+                ? $" 文件超过每次 {ExcelImportWorkbook.MaxRows} 行上限，请拆分后导入。" : "";
+            string shown = $"列表显示前 {Math.Min(2000, Issues.Count)} 项，保存错误报告可导出 {Issues.Count} 项。";
+            if (omittedIssues > 0) shown += $"另有 {omittedIssues} 项超过报告保留上限，请修正后重新校验。";
+            return counts + limit + Environment.NewLine + shown;
+        }
+    }
+
+    internal void WriteReport(string path)
+    {
+        using var writer = new StreamWriter(path, false, new UTF8Encoding(true));
+        writer.WriteLine("Excel行,字段或索引,目标类型,原值摘要,原因");
+        if (IssueCount > Issues.Count)
+            Write(new ImportIssue(0, "报告范围", $"共 {IssueCount} 项问题，保留 {Issues.Count} 项明细，请修正后重新校验。"));
+        foreach (var issue in Issues) Write(issue);
+
+        void Write(ImportIssue issue)
+        {
+            var fields = new[] { issue.Row == 0 ? "" : issue.Row.ToString(CultureInfo.InvariantCulture),
+                issue.Column, issue.Expected, issue.Actual, issue.Reason };
+            writer.WriteLine(string.Join(",", fields.Select(value => Util.Csv(value, value))));
+        }
+    }
 }
 
 internal sealed class ImportWriteException : Exception
@@ -107,35 +146,12 @@ internal sealed class SqlTableImport
     private async Task<ImportSchema> ReadSchema(SqlConnection connection, SqlTransaction transaction,
         ImportTable table, CancellationToken token)
     {
-        using var command = Command(connection, """
-            SELECT CONCAT(CONVERT(nvarchar(30),t.create_date,126), N'/', DB_ID()),
-              ISNULL(HAS_PERMS_BY_NAME(@qualified, 'OBJECT', 'SELECT'),0),
-              ISNULL(HAS_PERMS_BY_NAME(@qualified, 'OBJECT', 'INSERT'),0),
-              ISNULL(HAS_PERMS_BY_NAME(@qualified, 'OBJECT', 'VIEW DEFINITION'),0),
-              CASE WHEN EXISTS (SELECT 1 FROM sys.triggers tr
-                JOIN sys.trigger_events ev ON ev.object_id=tr.object_id
-                WHERE tr.parent_id=t.object_id AND tr.is_disabled=0 AND ev.type_desc='INSERT') THEN 1 ELSE 0 END,
-              CASE WHEN t.is_memory_optimized=1 OR t.is_external=1 OR t.is_filetable=1
-                OR t.temporal_type=1 THEN 1 ELSE 0 END
-            FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
-            WHERE t.object_id=@id AND s.name=@schema AND t.name=@table AND t.is_ms_shipped=0;
-
-            SELECT c.column_id,c.name,ISNULL(TYPE_NAME(c.system_type_id),N'unsupported'),
-              c.max_length,c.precision,c.scale,c.is_nullable,c.default_object_id,
-              ISNULL(OBJECT_DEFINITION(c.default_object_id),N''),
-              ISNULL(CONVERT(int,COLLATIONPROPERTY(c.collation_name,'CodePage')),0),
-              ISNULL(c.collation_name,N''),
-              CASE WHEN c.is_identity=1 OR c.is_computed=1 OR c.generated_always_type<>0
-                OR c.is_hidden=1 OR c.system_type_id=189 THEN 1 ELSE 0 END,
-              CASE WHEN c.encryption_type IS NULL THEN 0 ELSE 1 END
-            FROM sys.columns c WHERE c.object_id=@id ORDER BY c.column_id;
-
-            SELECT i.name,ic.column_id
-            FROM sys.indexes i JOIN sys.index_columns ic
-              ON ic.object_id=i.object_id AND ic.index_id=i.index_id
-            WHERE i.object_id=@id AND i.is_unique=1 AND i.is_disabled=0 AND i.has_filter=0
-              AND i.is_hypothetical=0 AND ic.key_ordinal>0 ORDER BY i.index_id,ic.key_ordinal;
-            """, transaction);
+        var catalog = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var probe = Command(connection, CatalogProbeSql, transaction))
+        using (var probeReader = await probe.ExecuteReaderAsync(token))
+            while (await probeReader.ReadAsync(token))
+                catalog.Add(probeReader.GetString(0) + "." + probeReader.GetString(1));
+        using var command = Command(connection, SchemaSql(catalog), transaction);
         command.Parameters.Add("@id", SqlDbType.Int).Value = table.Id;
         command.Parameters.Add("@qualified", SqlDbType.NVarChar, 520).Value = table.SqlName;
         command.Parameters.Add("@schema", SqlDbType.NVarChar, 128).Value = table.Schema;
@@ -165,6 +181,73 @@ internal sealed class SqlTableImport
             columns.ToArray(), keys, canSelect, canInsert, canInspect, trigger, restricted);
     }
 
+    internal const string CatalogProbeSql = """
+        SELECT CASE WHEN object_id=OBJECT_ID(N'sys.tables') THEN N'tables' ELSE N'columns' END,name
+        FROM sys.all_columns WHERE object_id IN (OBJECT_ID(N'sys.tables'),OBJECT_ID(N'sys.columns'));
+        """;
+
+    internal static string SchemaSql(ISet<string> catalog)
+    {
+        // Verify the basic catalog before treating optional metadata fields as unavailable.
+        foreach (string name in new[] { "tables.object_id", "tables.name", "tables.schema_id", "tables.create_date", "tables.is_ms_shipped",
+            "columns.object_id", "columns.column_id", "columns.name", "columns.system_type_id", "columns.max_length",
+            "columns.precision", "columns.scale", "columns.is_nullable", "columns.default_object_id", "columns.collation_name",
+            "columns.is_identity", "columns.is_computed" })
+            if (!catalog.Contains(name))
+                throw new InvalidOperationException("无法确认必要的系统表结构，已停止生成模板及导入。请核对元数据可见性与 SQL Server 版本。");
+        string restricted = "1=0", generated = "c.is_identity=1 OR c.is_computed=1 OR c.system_type_id=189";
+        foreach (string name in new[] { "is_memory_optimized", "is_external", "is_filetable" })
+            if (catalog.Contains("tables." + name)) restricted += " OR t." + name + "=1";
+        if (catalog.Contains("tables.temporal_type")) restricted += " OR t.temporal_type=1";
+        if (catalog.Contains("columns.generated_always_type")) generated += " OR c.generated_always_type<>0";
+        if (catalog.Contains("columns.is_hidden")) generated += " OR c.is_hidden=1";
+        string encrypted = catalog.Contains("columns.encryption_type")
+            ? "CASE WHEN c.encryption_type IS NULL THEN 0 ELSE 1 END" : "CONVERT(int,0)";
+        return $$"""
+            SELECT CONVERT(nvarchar(30),t.create_date,126)+N'/'+CONVERT(nvarchar(12),DB_ID()),
+              ISNULL(HAS_PERMS_BY_NAME(@qualified, 'OBJECT', 'SELECT'),0),
+              ISNULL(HAS_PERMS_BY_NAME(@qualified, 'OBJECT', 'INSERT'),0),
+              ISNULL(HAS_PERMS_BY_NAME(@qualified, 'OBJECT', 'VIEW DEFINITION'),0),
+              CASE WHEN EXISTS (SELECT 1 FROM sys.triggers tr
+                JOIN sys.trigger_events ev ON ev.object_id=tr.object_id
+                WHERE tr.parent_id=t.object_id AND tr.is_disabled=0 AND ev.type_desc='INSERT') THEN 1 ELSE 0 END,
+              CASE WHEN {{restricted}} THEN 1 ELSE 0 END
+            FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
+            WHERE t.object_id=@id AND s.name=@schema AND t.name=@table AND t.is_ms_shipped=0;
+
+            SELECT c.column_id,c.name,ISNULL(TYPE_NAME(c.system_type_id),N'unsupported'),
+              c.max_length,c.precision,c.scale,c.is_nullable,c.default_object_id,
+              ISNULL(OBJECT_DEFINITION(c.default_object_id),N''),
+              ISNULL(CONVERT(int,COLLATIONPROPERTY(c.collation_name,'CodePage')),0),
+              ISNULL(c.collation_name,N''),
+              CASE WHEN {{generated}} THEN 1 ELSE 0 END,
+              {{encrypted}}
+            FROM sys.columns c WHERE c.object_id=@id ORDER BY c.column_id;
+
+            SELECT i.name,ic.column_id
+            FROM sys.indexes i JOIN sys.index_columns ic
+              ON ic.object_id=i.object_id AND ic.index_id=i.index_id
+            WHERE i.object_id=@id AND i.is_unique=1 AND i.is_disabled=0 AND i.has_filter=0
+              AND i.is_hypothetical=0 AND ic.key_ordinal>0 ORDER BY i.index_id,ic.key_ordinal;
+            """;
+    }
+
+    internal string DescribeSqlError(SqlException exception)
+        => string.Join(Environment.NewLine, exception.Errors.Cast<SqlError>()
+            .Select(error => DescribeSqlError(error.Number, error.LineNumber, error.Message)).Distinct());
+
+    internal string DescribeSqlError(int number, int line, string message)
+    {
+        var settings = new SqlConnectionStringBuilder(connectionString);
+        string detail = (message ?? "").Replace(connectionString, "[连接信息已隐去]")
+            .Replace(settings.ConnectionString, "[连接信息已隐去]");
+        detail = new Exporter().Redact(detail, settings.Password);
+        string hint = number == 207
+            ? "读取元数据时引用了无效列，可能是服务器缺少相应系统字段。"
+            : number == 102 ? "数据库检查语句有语法错误。" : "请核对数据库返回的具体原因。";
+        return $"SQL Server 错误 {number}（SQL 第 {line} 行）。{hint}{Environment.NewLine}{detail}";
+    }
+
     internal async Task CheckExisting(ImportSchema schema, ImportPlan plan, CancellationToken token)
     {
         if (!schema.CanSelect || !plan.Valid || schema.Keys.Length == 0) return;
@@ -179,37 +262,49 @@ internal sealed class SqlTableImport
             int batchSize = Math.Min(100, 1800 / key.Columns.Length);
             foreach (var batch in candidates.Chunk(batchSize))
             {
-                using var command = Command(connection, "");
-                var checks = new List<string>();
-                for (int index = 0; index < batch.Length; index++)
-                {
-                    var row = batch[index];
-                    var conditions = new List<string>();
-                    foreach (int id in key.Columns)
-                    {
-                        var column = columns[id];
-                        string name = ImportTable.Quote(column.Name);
-                        object value = row.Values[id];
-                        if (value == DBNull.Value) conditions.Add(name + " IS NULL");
-                        else
-                        {
-                            string parameter = AddValue(command, column, value);
-                            if (!string.IsNullOrEmpty(column.Collation))
-                                parameter += " COLLATE " + ImportTable.Quote(column.Collation);
-                            conditions.Add(name + "=" + parameter);
-                        }
-                    }
-                    checks.Add($"SELECT {row.Number} AS ExcelRow WHERE EXISTS (SELECT 1 FROM {schema.Table.SqlName} WHERE {string.Join(" AND ", conditions)})");
-                }
-                command.CommandText = string.Join(" UNION ALL ", checks);
+                using var command = ExistingCheckCommand(connection, schema.Table,
+                    key.Columns.Select(id => columns[id]).ToArray(), batch);
+                command.CommandTimeout = timeout;
                 using var reader = await command.ExecuteReaderAsync(token);
                 while (await reader.ReadAsync(token))
                 {
-                    plan.Issues.Add(new ImportIssue(reader.GetInt32(0), key.Name, "目标表已有相同唯一键。"));
-                    if (plan.Issues.Count >= 2000) return;
+                    plan.AddIssue(new ImportIssue(reader.GetInt32(0), key.Name, "目标表已有相同唯一键。请核对该行与数据库现有记录。"));
                 }
             }
         }
+    }
+
+    internal static SqlCommand ExistingCheckCommand(SqlConnection connection, ImportTable table,
+        ImportColumn[] columns, ImportRow[] rows)
+    {
+        // COLLATE requires a literal collation token, without identifier brackets.
+        // Metadata supplies the name; validate it before including it in SQL.
+        foreach (var column in columns)
+            if (!string.IsNullOrEmpty(column.Collation)
+                && !Regex.IsMatch(column.Collation, @"\A[A-Za-z][A-Za-z0-9_]{0,127}\z", RegexOptions.CultureInvariant))
+                throw new InvalidOperationException("字段排序规则名称格式不受支持，无法完成唯一键检查。");
+        var command = new SqlCommand("", connection);
+        var checks = new List<string>();
+        foreach (var row in rows)
+        {
+            var conditions = new List<string>();
+            foreach (var column in columns)
+            {
+                string name = ImportTable.Quote(column.Name);
+                object value = row.Values[column.Id];
+                if (value == DBNull.Value) conditions.Add(name + " IS NULL");
+                else
+                {
+                    string parameter = AddValue(command, column, value);
+                    if (!string.IsNullOrEmpty(column.Collation))
+                        parameter += " COLLATE " + column.Collation;
+                    conditions.Add(name + "=" + parameter);
+                }
+            }
+            checks.Add($"SELECT {row.Number} AS ExcelRow WHERE EXISTS (SELECT 1 FROM {table.SqlName} WHERE {string.Join(" AND ", conditions)})");
+        }
+        command.CommandText = string.Join(" UNION ALL ", checks);
+        return command;
     }
 
     internal async Task<int> Insert(ImportSchema schema, ImportPlan plan, CancellationToken token)

@@ -15,7 +15,7 @@ namespace SqlResultExporter;
 
 internal static class ExcelImportWorkbook
 {
-    internal const int MaxRows = 5000;
+    internal const int MaxRows = 50000;
     private const string DataSheet = "填写数据";
     private const string FieldSheet = "字段说明";
     private const string MetadataSheet = "_导入信息";
@@ -150,7 +150,7 @@ internal static class ExcelImportWorkbook
         var stamp = stampRow == null ? new Dictionary<int, CellContent>() : ReadRow(stampRow, shared);
         if (!stamp.TryGetValue(1, out var format) || format.Invalid || format.Text != Format
             || !stamp.TryGetValue(2, out var identity) || identity.Invalid || identity.Text != schema.Stamp)
-            throw new InvalidDataException("模板与当前目标表或表结构不匹配。请重新下载模板。");
+            throw new InvalidDataException("模板校验标记与当前连接、目标表或字段/唯一键定义不一致。请在当前连接下重新下载模板，仅复制填写数据页的数据区域，保留新模板的表头及隐藏工作表。");
 
         var rows = GetRows(workbook, DataSheet);
         using var iterator = rows.GetEnumerator();
@@ -178,33 +178,40 @@ internal static class ExcelImportWorkbook
             previous = row;
             var cells = ReadRow(iterator.Current, shared);
             if (cells.Values.All(cell => cell.Text.Length == 0 && !cell.Invalid)) continue;
-            if (++plan.DataRows > MaxRows) throw new InvalidDataException($"单次最多导入 {MaxRows} 个非空数据行。");
-            int previousIssues = plan.Issues.Count;
+            plan.DataRows++;
+            int previousIssues = plan.IssueCount;
             var values = new Dictionary<int, object>();
             foreach (var entry in cells.Where(cell => !mapping.ContainsKey(cell.Key) && (cell.Value.Invalid || cell.Value.Text.Length > 0)))
-                plan.Issues.Add(new ImportIssue(row, ColumnName(entry.Key), "此列不在模板中。"));
+                plan.AddIssue(new ImportIssue(row, ColumnName(entry.Key), "此列不在模板中。请移除多余数据列或恢复模板表头。",
+                    "", Preview(entry.Value.Text)));
             foreach (var entry in mapping)
             {
                 var column = entry.Value;
                 if (!cells.TryGetValue(entry.Key, out var value) || (!value.Invalid && value.Text.Length == 0))
                 {
-                    if (column.Required) plan.Issues.Add(new ImportIssue(row, column.Name, "必填。"));
+                    if (column.Required) plan.AddIssue(new ImportIssue(row, column.Name,
+                        "此字段必填且没有数据库默认值，请补齐数据。", column.Description, "〔空白〕"));
                     else if (!column.HasDefault) values.Add(column.Id, DBNull.Value);
                 }
                 else if (value.Invalid)
-                    plan.Issues.Add(new ImportIssue(row, column.Name, "请填写常量，公式和错误单元格暂不支持。"));
+                    plan.AddIssue(new ImportIssue(row, column.Name, "请填写常量，公式和错误单元格暂不支持。",
+                        column.Description, Preview(value.Text)));
                 else
                 {
                     try { values.Add(column.Id, ExcelImportValues.Parse(column, value.Text, value.Numeric, date1904)); }
-                    catch (FormatException ex) { plan.Issues.Add(new ImportIssue(row, column.Name, ex.Message)); }
+                    catch (FormatException ex) { plan.AddIssue(new ImportIssue(row, column.Name, ex.Message,
+                        column.Description, Preview(value.Text))); }
                     catch (Exception ex) when (ex is ArgumentException or OverflowException or System.Data.SqlTypes.SqlTypeException)
-                    { plan.Issues.Add(new ImportIssue(row, column.Name, "值超出目标列可保存的范围。")); }
+                    { plan.AddIssue(new ImportIssue(row, column.Name, "值超出目标列可保存的范围，请核对类型、长度和数值范围。",
+                        column.Description, Preview(value.Text))); }
                 }
             }
-            if (plan.Issues.Count == previousIssues) plan.Rows.Add(new ImportRow(row, values));
-            if (plan.Issues.Count >= 2000) throw new InvalidDataException("工作簿错误超过 2000 项。请先核对模板格式和必填字段。");
+            if (plan.IssueCount == previousIssues && plan.DataRows <= MaxRows) plan.Rows.Add(new ImportRow(row, values));
         }
-        if (plan.DataRows == 0) plan.Issues.Add(new ImportIssue(0, "", "填写数据页没有可导入数据。"));
+        if (plan.DataRows > MaxRows) plan.AddIssue(new ImportIssue(0, "工作簿行数",
+            $"文件共有 {plan.DataRows} 个非空数据行，单次最多 {MaxRows} 行。请拆分文件后分别校验。",
+            $"最多 {MaxRows} 行", plan.DataRows.ToString(CultureInfo.InvariantCulture)));
+        if (plan.DataRows == 0) plan.AddIssue(new ImportIssue(0, "", "填写数据页没有可导入数据。"));
         CheckDuplicates(schema, plan);
         return plan;
     }
@@ -218,8 +225,7 @@ internal static class ExcelImportWorkbook
             {
                 string values = Util.Json(key.Columns.Select(id => Util.Value(row.Values[id])).ToArray());
                 if (!seen.TryAdd(values, row.Number))
-                    plan.Issues.Add(new ImportIssue(row.Number, key.Name, $"与 Excel 第 {seen[values]} 行的唯一键重复。"));
-                if (plan.Issues.Count >= 2000) return;
+                    plan.AddIssue(new ImportIssue(row.Number, key.Name, $"与 Excel 第 {seen[values]} 行的唯一键重复。"));
             }
         }
     }
@@ -245,6 +251,8 @@ internal static class ExcelImportWorkbook
 
     private sealed record CellContent(string Text, bool Numeric, bool Invalid);
 
+    private static string Preview(string value) => value.Length > 160 ? value[..160] + "…〔摘要〕" : value;
+
     private static Dictionary<int, CellContent> ReadRow(Row row, SharedStringItem[] shared)
     {
         var values = new Dictionary<int, CellContent>();
@@ -262,7 +270,7 @@ internal static class ExcelImportWorkbook
             bool invalid = cell.CellFormula != null || type == CellValues.Error;
             if (type == CellValues.SharedString)
             {
-                if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int id) || id >= shared.Length)
+                if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int id) || id < 0 || id >= shared.Length)
                     throw new InvalidDataException("Excel 共享文本索引无效。");
                 value = RichText(shared[id]);
             }

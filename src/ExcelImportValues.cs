@@ -54,7 +54,7 @@ internal static class ExcelImportValues
         var type = ParameterType(column.Type);
         if (type == SqlDbType.NVarChar)
         {
-            if (numericCell) throw new FormatException("此列需要文本，请按原值重新填写，以保留前导零。");
+            if (numericCell) throw new FormatException("单元格保存为 Excel 数字，但目标列需要文本。请从原始数据按文本粘贴原值，以保留前导零及完整数字。");
             int bytes;
             try
             {
@@ -73,7 +73,7 @@ internal static class ExcelImportValues
         if (numericCell && (type is SqlDbType.BigInt or SqlDbType.Decimal or SqlDbType.Money or SqlDbType.SmallMoney)
             && (!Regex.IsMatch(text, @"^[+-]?[0-9]+(?:\.[0-9]+)?$")
                 || text.TrimStart('+', '-', '0').Replace(".", "").TrimStart('0').Length > 15))
-            throw new FormatException("Excel 数值可能已丢失精度。请用文本重新填写原始数字。");
+            throw new FormatException("Excel 数值超过当前 15 位数字保护范围或使用了科学计数法，可能已丢失精度。请从原始来源按文本粘贴数字，仅调整显示小数位不能恢复原值。");
         return type switch
         {
             SqlDbType.TinyInt when byte.TryParse(text, NumberStyles.Integer, Invariant, out byte tiny) => tiny,
@@ -103,8 +103,10 @@ internal static class ExcelImportValues
         string[] parts = text.TrimStart('+', '-').Split('.');
         string integral = parts[0].TrimStart('0');
         string fraction = parts.Length == 2 ? parts[1].TrimEnd('0') : "";
-        if (integral.Length > column.Precision - column.Scale || fraction.Length > column.Scale)
-            throw new FormatException("整数位或小数位超出列精度。");
+        if (integral.Length > column.Precision - column.Scale)
+            throw new FormatException($"原值整数部分有 {integral.Length} 位，目标最多允许 {column.Precision - column.Scale} 位。请核对原值或字段精度。");
+        if (fraction.Length > column.Scale)
+            throw new FormatException($"原值小数部分有 {fraction.Length} 位（不计末尾零），目标最多允许 {column.Scale} 位。请确认业务取舍后调整原值或字段精度。");
         string normalized = (text.StartsWith('-') ? "-" : "") + (integral.Length == 0 ? "0" : integral)
             + (fraction.Length == 0 ? "" : "." + fraction);
         return SqlDecimal.ConvertToPrecScale(SqlDecimal.Parse(normalized), column.Precision, column.Scale);
